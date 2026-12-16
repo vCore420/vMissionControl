@@ -1,7 +1,9 @@
 // Creative roadmap, Phase 4 — a thin Jellyfin client for the "now playing"
 // widget. Just the transport: global fetch + an AbortController timeout, no
 // client library, same instinct as comfy.js / ollama.js. Auth is the API key
-// (config.jellyfin.apiKey) sent as the X-Emby-Token header, so it never
+// (config.jellyfin.apiKey) sent in the standard Authorization header using
+// Jellyfin's MediaBrowser scheme (Jellyfin 12 removed the old X-Emby-Token /
+// X-MediaBrowser-Token / X-Emby-Authorization headers and ?api_key=). It never
 // reaches the browser — sanitizeConfig strips it, the image proxy below
 // keeps it server-side, and only the settings route ever writes it.
 
@@ -11,6 +13,17 @@ const TIMEOUT_MS = 6000;
 const TICKS_PER_SEC = 10_000_000; // Jellyfin measures time in 100-nanosecond ticks
 
 const COMMANDS = new Set(['PlayPause', 'Pause', 'Unpause', 'Stop', 'NextTrack', 'PreviousTrack']);
+
+// Jellyfin 12 only accepts `Authorization: MediaBrowser Token="…"` (or the
+// ?ApiKey= query param, which we avoid). Client/Device/DeviceId/Version are
+// optional with an API key but make this show up sensibly in the dashboard's
+// Devices/Activity pages. Values are URL-encoded, per the Jellyfin auth spec.
+const AUTH_INFO = { Client: 'MissionControl', Device: 'MissionControl', DeviceId: 'mission-control', Version: '1.0' };
+
+function authHeader(apiKey) {
+  const parts = { Token: apiKey, ...AUTH_INFO };
+  return `MediaBrowser ${Object.entries(parts).map(([k, v]) => `${k}="${encodeURIComponent(v)}"`).join(', ')}`;
+}
 
 function creds(config) {
   const baseUrl = normalizeBaseUrl(config.jellyfin?.baseUrl || '');
@@ -33,11 +46,12 @@ async function jf(config, path, { method = 'GET', body } = {}) {
   try {
     const res = await fetch(`${baseUrl}${path}`, {
       method,
-      headers: { 'X-Emby-Token': apiKey, ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      headers: { Authorization: authHeader(apiKey), ...(body ? { 'Content-Type': 'application/json' } : {}) },
       body: body ? JSON.stringify(body) : undefined,
       signal: controller.signal,
     });
-    if (res.status === 401) throw new Error('Jellyfin rejected the API key');
+    if (res.status === 401) throw new Error('Jellyfin rejected the API key (check it still exists under Dashboard → API Keys)');
+    if (res.status === 403) throw new Error('Jellyfin refused this request — the API key lacks permission');
     if (!res.ok) throw new Error(`Jellyfin ${method} ${path.split('?')[0]} returned ${res.status}`);
     const text = await res.text();
     return text ? JSON.parse(text) : null;
@@ -102,7 +116,7 @@ export async function fetchImage(config, itemId, tag) {
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
   try {
     const res = await fetch(`${baseUrl}/Items/${encodeURIComponent(itemId)}/Images/Primary?${qs}`, {
-      headers: { 'X-Emby-Token': apiKey },
+      headers: { Authorization: authHeader(apiKey) },
       signal: controller.signal,
     });
     if (!res.ok) return null;

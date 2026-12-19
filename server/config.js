@@ -277,7 +277,7 @@ async function migrate(config) {
   // The apiKey is a real credential: sanitizeConfig strips it before config
   // ever reaches a client (only `hasApiKey` goes out), same as auth's salt/hash.
   if (!config.jellyfin) {
-    config.jellyfin = { baseUrl: '', apiKey: '' };
+    config.jellyfin = { baseUrl: '', apiKey: '', userId: '' };
     changed = true;
   }
   // Connections predate the depends-on/related distinction — anything
@@ -329,7 +329,7 @@ export function sanitizeConfig(config) {
     // The Jellyfin API key never leaves the server — clients get the URL and
     // a "there is a key" flag, and the settings UI only sends a new key when
     // the field is actually filled in.
-    jellyfin: { baseUrl: config.jellyfin?.baseUrl || '', hasApiKey: !!config.jellyfin?.apiKey },
+    jellyfin: { baseUrl: config.jellyfin?.baseUrl || '', hasApiKey: !!config.jellyfin?.apiKey, userId: config.jellyfin?.userId || '' },
     // Same treatment for a game server's RCON password (creative roadmap
     // Phase 5) — strip it, leave a flag.
     services: (config.services || []).map((s) =>

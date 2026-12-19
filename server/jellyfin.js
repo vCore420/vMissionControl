@@ -81,6 +81,10 @@ export async function getNowPlaying(config) {
     .filter((s) => s.NowPlayingItem)
     .map((s) => {
       const item = s.NowPlayingItem;
+      const ps = s.PlayState || {};
+      const tc = s.TranscodingInfo || null;
+      const supported = Array.isArray(s.SupportedCommands) ? s.SupportedCommands : [];
+      const reasons = tc?.TranscodeReasons;
       return {
         sessionId: s.Id,
         deviceName: s.DeviceName || s.Client || 'a device',
@@ -91,8 +95,27 @@ export async function getNowPlaying(config) {
         itemId: item.Id || null,
         imageTag: item.ImageTags?.Primary || null,
         durationSec: sec(item.RunTimeTicks),
-        positionSec: sec(s.PlayState?.PositionTicks),
-        isPaused: !!s.PlayState?.IsPaused,
+        positionSec: sec(ps.PositionTicks),
+        isPaused: !!ps.IsPaused,
+        // Seek / volume. canSeek comes from the client; volume only shows when
+        // the device says it handles SetVolume.
+        canSeek: ps.CanSeek !== false,
+        volume: Number.isFinite(ps.VolumeLevel) ? ps.VolumeLevel : null,
+        isMuted: !!ps.IsMuted,
+        canSetVolume: supported.includes('SetVolume'),
+        // Direct play / direct stream / transcode, plus why.
+        playMethod: ps.PlayMethod || null,
+        transcode: tc
+          ? {
+              videoDirect: tc.IsVideoDirect ?? null,
+              audioDirect: tc.IsAudioDirect ?? null,
+              videoCodec: tc.VideoCodec || null,
+              audioCodec: tc.AudioCodec || null,
+              bitrate: tc.Bitrate || null,
+              hwAccel: tc.HardwareAccelerationType || null,
+              reasons: Array.isArray(reasons) ? reasons : reasons ? String(reasons).split(',').map((r) => r.trim()) : [],
+            }
+          : null,
       };
     });
 }
@@ -101,6 +124,133 @@ export async function getNowPlaying(config) {
 export async function sendCommand(config, sessionId, command) {
   if (!COMMANDS.has(command)) throw new Error(`unsupported command: ${command}`);
   await jf(config, `/Sessions/${encodeURIComponent(sessionId)}/Playing/${command}`, { method: 'POST' });
+}
+
+// POST /Sessions/{id}/Playing/Seek
+export async function seekTo(config, sessionId, positionSec) {
+  const ticks = Math.round(Number(positionSec) * TICKS_PER_SEC);
+  if (!Number.isFinite(ticks) || ticks < 0) throw new Error('bad seek position');
+  await jf(config, `/Sessions/${encodeURIComponent(sessionId)}/Playing/Seek?seekPositionTicks=${ticks}`, { method: 'POST' });
+}
+
+// POST /Sessions/{id}/Command — a GeneralCommand (SetVolume / Mute / Unmute).
+async function generalCommand(config, sessionId, name, args) {
+  await jf(config, `/Sessions/${encodeURIComponent(sessionId)}/Command`, {
+    method: 'POST',
+    body: { Name: name, ...(args ? { Arguments: args } : {}) },
+  });
+}
+
+export async function setVolume(config, sessionId, volume) {
+  const v = Math.round(Number(volume));
+  if (!Number.isFinite(v) || v < 0 || v > 100) throw new Error('volume must be 0-100');
+  await generalCommand(config, sessionId, 'SetVolume', { Volume: String(v) });
+}
+
+export async function setMuted(config, sessionId, muted) {
+  await generalCommand(config, sessionId, muted ? 'Mute' : 'Unmute');
+}
+
+// GET /Users — needs an admin API key (which is what a dashboard key is).
+export async function listUsers(config) {
+  const users = await jf(config, '/Users');
+  return (Array.isArray(users) ? users : [])
+    .filter((u) => !u.Policy?.IsDisabled)
+    .map((u) => ({ id: u.Id, name: u.Name }));
+}
+
+// Devices that can be told to play something. activeWithinSeconds matches what
+// Jellyfin's own Dashboard uses, so stale sessions don't clutter the list.
+export async function getTargets(config) {
+  const sessions = await jf(config, '/Sessions?activeWithinSeconds=960');
+  return (Array.isArray(sessions) ? sessions : [])
+    .filter((s) => s.SupportsRemoteControl)
+    .map((s) => ({
+      sessionId: s.Id,
+      deviceName: s.DeviceName || 'a device',
+      client: s.Client || null,
+      userName: s.UserName || null,
+      isPlaying: !!s.NowPlayingItem,
+    }));
+}
+
+const PLAYABLE_TYPES = 'Movie,Series,Episode,Audio,MusicAlbum';
+
+function subtitleFor(i) {
+  switch (i.Type) {
+    case 'Episode': {
+      const se = i.ParentIndexNumber != null && i.IndexNumber != null ? ` · S${i.ParentIndexNumber}E${i.IndexNumber}` : '';
+      return `${i.SeriesName || ''}${se}`.trim() || null;
+    }
+    case 'Audio':
+      return [i.Artists?.[0] || i.AlbumArtist, i.Album].filter(Boolean).join(' — ') || null;
+    case 'MusicAlbum':
+      return i.AlbumArtist || null;
+    default:
+      return i.ProductionYear ? String(i.ProductionYear) : null;
+  }
+}
+
+function normaliseItem(i) {
+  return {
+    id: i.Id,
+    name: i.Name || 'Unknown',
+    type: i.Type || null,
+    subtitle: subtitleFor(i),
+    imageTag: i.ImageTags?.Primary || null,
+    durationSec: sec(i.RunTimeTicks),
+    resumeSec: sec(i.UserData?.PlaybackPositionTicks),
+  };
+}
+
+// GET /Items?searchTerm=… — scoped to a user so the results respect that
+// user's library access.
+export async function searchItems(config, userId, query) {
+  const qs = new URLSearchParams({
+    userId,
+    searchTerm: query,
+    includeItemTypes: PLAYABLE_TYPES,
+    recursive: 'true',
+    limit: '24',
+    enableTotalRecordCount: 'false',
+    imageTypeLimit: '1',
+    enableImageTypes: 'Primary',
+  });
+  const data = await jf(config, `/Items?${qs}`);
+  return (data?.Items || []).map(normaliseItem);
+}
+
+// "Continue watching" + "Next up" for the empty-search state. Each half fails
+// independently so one missing route doesn't blank the whole picker.
+export async function browseItems(config, userId) {
+  const common = { userId, limit: '12', enableTotalRecordCount: 'false', imageTypeLimit: '1', enableImageTypes: 'Primary' };
+
+  const resume = async () => {
+    const qs = new URLSearchParams({ ...common, mediaTypes: 'Video,Audio' });
+    try {
+      return await jf(config, `/UserItems/Resume?${qs}`);
+    } catch (err) {
+      if (!/returned 404/.test(err.message)) throw err;
+      return jf(config, `/Users/${encodeURIComponent(userId)}/Items/Resume?${qs}`); // older route
+    }
+  };
+  const nextUp = () => jf(config, `/Shows/NextUp?${new URLSearchParams(common)}`);
+
+  const [r, n] = await Promise.allSettled([resume(), nextUp()]);
+  if (r.status === 'rejected' && n.status === 'rejected') throw r.reason;
+  return {
+    continueWatching: r.status === 'fulfilled' ? (r.value?.Items || []).map(normaliseItem) : [],
+    nextUp: n.status === 'fulfilled' ? (n.value?.Items || []).map(normaliseItem) : [],
+  };
+}
+
+// POST /Sessions/{id}/Playing?playCommand=PlayNow — the server expands a
+// series/album into its episodes/tracks for the controlling user.
+export async function playItem(config, sessionId, itemId, { userId, startPositionSec } = {}) {
+  const qs = new URLSearchParams({ playCommand: 'PlayNow', itemIds: itemId });
+  if (userId) qs.set('controllingUserId', userId);
+  if (startPositionSec > 0) qs.set('startPositionTicks', String(Math.round(startPositionSec * TICKS_PER_SEC)));
+  await jf(config, `/Sessions/${encodeURIComponent(sessionId)}/Playing?${qs}`, { method: 'POST' });
 }
 
 // GET /Items/{id}/Images/Primary — proxied so the <img> tag doesn't need the

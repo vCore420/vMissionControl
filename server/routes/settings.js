@@ -337,7 +337,7 @@ settingsRouter.put('/', async (req, res) => {
 
   if (body.jellyfin) {
     const j = body.jellyfin;
-    const cur = config.jellyfin || { baseUrl: '', apiKey: '' };
+    const cur = config.jellyfin || { baseUrl: '', apiKey: '', userId: '' };
     const baseUrl = normalizeBaseUrl(j.baseUrl ?? cur.baseUrl ?? '');
     if (baseUrl && !/^https?:\/\//i.test(baseUrl)) {
       return res.status(400).json({ error: 'Jellyfin URL must start with http:// or https://' });
@@ -347,7 +347,13 @@ settingsRouter.put('/', async (req, res) => {
       // A blank key field means "keep what's saved" — the UI never round-trips
       // the real key (sanitizeConfig strips it), so it can only send a new one.
       apiKey: typeof j.apiKey === 'string' && j.apiKey.trim() ? j.apiKey.trim() : cur.apiKey || '',
+      // Which Jellyfin user the picker browses/searches as. '' = auto (only
+      // works when the server has a single user).
+      userId: typeof j.userId === 'string' ? j.userId.trim() : cur.userId || '',
     };
+    if (config.jellyfin.userId && !/^[a-f0-9-]{16,40}$/i.test(config.jellyfin.userId)) {
+      return res.status(400).json({ error: 'Jellyfin user id looks invalid' });
+    }
     logActivity('settings', 'Updated Jellyfin settings', ip);
   }
 
@@ -367,7 +373,7 @@ settingsRouter.put('/', async (req, res) => {
     code: config.code,
     comfy: config.comfy,
     security: config.security,
-    jellyfin: { baseUrl: config.jellyfin?.baseUrl || '', hasApiKey: !!config.jellyfin?.apiKey },
+    jellyfin: { baseUrl: config.jellyfin?.baseUrl || '', hasApiKey: !!config.jellyfin?.apiKey, userId: config.jellyfin?.userId || '' },
   });
 });
 

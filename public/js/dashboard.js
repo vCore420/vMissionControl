@@ -433,9 +433,86 @@ function fmtTime(sec) {
   return h ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
 }
 
+// ----- Jellyfin widget: styles, badge, picker -----
+// The few new elements (seek hit-area, volume row, transcode badge, the
+// Play-something dialog) bring their own small stylesheet so nothing has to be
+// added to style.css. Colours fall back to neutral values if a theme variable
+// isn't defined.
+
+const JF_TARGET_KEY = 'mc:jfTarget';
+let jfStylesAdded = false;
+
+function ensureJellyfinStyles() {
+  if (jfStylesAdded) return;
+  jfStylesAdded = true;
+  const st = document.createElement('style');
+  st.textContent = `
+    .jf-badge{display:inline-block;margin-left:6px;padding:0 6px;border-radius:8px;font-size:.75em;background:rgba(128,128,128,.25)}
+    .jf-badge.is-transcode{background:rgba(255,170,0,.3)}
+    .jf-reasons{font-size:.75em;opacity:.7;margin-top:2px}
+    .jf-seekwrap{padding:6px 0;cursor:pointer}
+    .jf-vol{display:flex;align-items:center;gap:6px;margin-top:6px}
+    .jf-vol input[type=range]{flex:1;min-width:60px;accent-color:currentColor}
+    .jf-voltxt{min-width:2.2em;text-align:right;font-size:.8em;opacity:.7}
+    .jf-btn,.jf-vol button,.jf-picker button{background:rgba(128,128,128,.2);border:1px solid rgba(128,128,128,.35);color:inherit;border-radius:6px;padding:3px 10px;cursor:pointer;font:inherit}
+    .jf-btn:hover,.jf-vol button:hover,.jf-picker button:hover{background:rgba(128,128,128,.35)}
+    .jf-footer{margin-top:8px}
+    .jf-picker-overlay{position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;padding:16px}
+    .jf-picker{width:min(720px,100%);max-height:85vh;display:flex;flex-direction:column;gap:10px;padding:16px;border-radius:12px;background:var(--surface,#1c1c22);color:var(--text,#e8e8ee);box-shadow:0 10px 40px rgba(0,0,0,.5)}
+    .jf-picker-head{display:flex;justify-content:space-between;align-items:center}
+    .jf-picker-row{display:flex;gap:8px;align-items:center}
+    .jf-picker-row label{display:flex;gap:8px;align-items:center;flex:1}
+    .jf-picker select,.jf-picker input[type=search]{flex:1;min-width:0;padding:6px 8px;border-radius:6px;border:1px solid rgba(128,128,128,.4);background:rgba(128,128,128,.12);color:inherit;font:inherit}
+    .jf-results{overflow:auto;display:flex;flex-direction:column;gap:6px;min-height:120px}
+    .jf-section{font-size:.8em;text-transform:uppercase;letter-spacing:.05em;opacity:.65;margin:6px 0 2px}
+    .jf-card{display:flex;gap:10px;padding:6px;border-radius:8px;background:rgba(128,128,128,.1)}
+    .jf-card-img{width:48px;height:72px;object-fit:cover;border-radius:4px;flex:none}
+    .jf-card-info{min-width:0;flex:1}
+    .jf-card-title{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .jf-card-sub{font-size:.8em;opacity:.7;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+    .jf-card-actions{display:flex;gap:6px;margin-top:6px;flex-wrap:wrap}
+    .jf-empty{opacity:.7;padding:12px 4px}
+  `;
+  document.head.appendChild(st);
+}
+
+const humanise = (s) => String(s).replace(/([a-z])([A-Z])/g, '$1 $2').toLowerCase();
+
+function jellyfinBadge(s) {
+  if (!s.playMethod) return '';
+  if (s.playMethod === 'Transcode') {
+    const t = s.transcode;
+    const tip = t
+      ? [
+          `video: ${t.videoDirect === false ? `transcoding${t.videoCodec ? ` to ${t.videoCodec}` : ''}` : 'direct'}`,
+          `audio: ${t.audioDirect === false ? `transcoding${t.audioCodec ? ` to ${t.audioCodec}` : ''}` : 'direct'}`,
+          t.bitrate ? `${(t.bitrate / 1e6).toFixed(1)} Mbps` : '',
+          t.hwAccel ? `hw: ${t.hwAccel}` : '',
+        ].filter(Boolean).join(' · ')
+      : '';
+    return `<span class="jf-badge is-transcode" title="${escapeAttr(tip)}">Transcoding${t?.hwAccel ? ' (HW)' : ''}</span>`;
+  }
+  return `<span class="jf-badge">${s.playMethod === 'DirectStream' ? 'Direct stream' : 'Direct play'}</span>`;
+}
+
+function jellyfinReasons(s) {
+  const r = s.transcode?.reasons;
+  if (s.playMethod !== 'Transcode' || !r?.length) return '';
+  return `<div class="jf-reasons">why: ${escapeHtml(r.map(humanise).join(', '))}</div>`;
+}
+
 async function refreshJellyfinWidget(w) {
   const box = el('boardGrid').querySelector(`.board-widget[data-id="${w.id}"] .board-widget-jellyfin`);
   if (!box) return;
+  ensureJellyfinStyles();
+  if (!box._jfWired) {
+    box._jfWired = true;
+    box.addEventListener('click', (e) => {
+      if (e.target.closest('.jf-open-picker')) openJellyfinPicker();
+    });
+  }
+  const footer = `<div class="jf-footer"><button type="button" class="jf-btn jf-open-picker">＋ Play something</button></div>`;
+
   let data;
   try {
     data = await api.jellyfinNowPlaying();
@@ -443,6 +520,9 @@ async function refreshJellyfinWidget(w) {
     box.innerHTML = `<div class="board-widget-jf-empty">⚠ ${escapeHtml(err.message)}</div>`;
     return;
   }
+  // Mid-drag on a slider: don't rebuild the DOM under the user's finger.
+  if (Date.now() < (box._jfBusyUntil || 0)) return;
+
   if (!data.configured) {
     box.innerHTML = `<div class="board-widget-jf-empty">Set up Jellyfin in Settings → Jellyfin</div>`;
     return;
@@ -452,23 +532,35 @@ async function refreshJellyfinWidget(w) {
     return;
   }
   if (!data.sessions.length) {
-    box.innerHTML = `<div class="board-widget-jf-empty">Nothing playing</div>`;
+    box.innerHTML = `<div class="board-widget-jf-empty">Nothing playing</div>${footer}`;
     return;
   }
 
   box.innerHTML = data.sessions.map((s) => {
     const pct = s.durationSec ? Math.min(100, Math.round((s.positionSec / s.durationSec) * 100)) : 0;
+    const seekable = s.canSeek && s.durationSec > 0;
+    const vol = Number.isFinite(s.volume) ? Math.round(s.volume) : 50;
     const poster = s.itemId
       ? `<img class="board-widget-jf-poster" alt="" src="${escapeAttr(api.jellyfinImageUrl(s.itemId, s.imageTag))}" onerror="this.remove()" />`
       : '';
+    const volume = s.canSetVolume
+      ? `<div class="jf-vol">
+            <button type="button" data-mute="${s.isMuted ? '0' : '1'}" title="${s.isMuted ? 'Unmute' : 'Mute'}">${s.isMuted ? '🔇' : '🔊'}</button>
+            <input type="range" min="0" max="100" value="${vol}" data-vol aria-label="Volume" />
+            <span class="jf-voltxt">${vol}</span>
+          </div>`
+      : '';
     return `
-      <div class="board-widget-jf-session" data-session="${escapeAttr(s.sessionId)}">
+      <div class="board-widget-jf-session" data-session="${escapeAttr(s.sessionId)}" data-duration="${s.durationSec || 0}">
         ${poster}
         <div class="board-widget-jf-info">
           <div class="board-widget-jf-title">${escapeHtml(s.title)}</div>
           ${s.subtitle ? `<div class="board-widget-jf-sub">${escapeHtml(String(s.subtitle))}</div>` : ''}
-          <div class="board-widget-jf-meta">on ${escapeHtml(s.deviceName)}${s.userName ? ` · ${escapeHtml(s.userName)}` : ''}</div>
-          <div class="board-widget-jf-bar"><span style="width:${pct}%"></span></div>
+          <div class="board-widget-jf-meta">on ${escapeHtml(s.deviceName)}${s.userName ? ` · ${escapeHtml(s.userName)}` : ''}${jellyfinBadge(s)}</div>
+          ${jellyfinReasons(s)}
+          <div class="jf-seekwrap" ${seekable ? 'data-seek title="Click to seek"' : ''}>
+            <div class="board-widget-jf-bar"><span style="width:${pct}%"></span></div>
+          </div>
           <div class="board-widget-jf-time">${fmtTime(s.positionSec)}${s.durationSec ? ` / ${fmtTime(s.durationSec)}` : ''}</div>
           <div class="board-widget-jf-controls">
             <button type="button" data-cmd="PreviousTrack" title="Previous">⏮</button>
@@ -476,12 +568,17 @@ async function refreshJellyfinWidget(w) {
             <button type="button" data-cmd="NextTrack" title="Next">⏭</button>
             <button type="button" data-cmd="Stop" title="Stop">⏹</button>
           </div>
+          ${volume}
         </div>
       </div>`;
-  }).join('');
+  }).join('') + footer;
+
+  const later = () => setTimeout(() => refreshJellyfinWidget(w), 500);
 
   box.querySelectorAll('.board-widget-jf-session').forEach((row) => {
     const sessionId = row.dataset.session;
+    const duration = Number(row.dataset.duration) || 0;
+
     row.querySelectorAll('button[data-cmd]').forEach((btn) => {
       btn.addEventListener('click', async () => {
         btn.disabled = true;
@@ -490,10 +587,197 @@ async function refreshJellyfinWidget(w) {
         } catch (err) {
           toast(err.message, true);
         }
-        setTimeout(() => refreshJellyfinWidget(w), 500);
+        later();
       });
     });
+
+    // Click the progress bar to seek.
+    row.querySelector('[data-seek]')?.addEventListener('click', async (e) => {
+      const bar = e.currentTarget.querySelector('.board-widget-jf-bar');
+      const rect = bar.getBoundingClientRect();
+      const frac = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width));
+      bar.firstElementChild.style.width = `${frac * 100}%`; // optimistic
+      try {
+        await api.jellyfinSeek(sessionId, Math.round(frac * duration));
+      } catch (err) {
+        toast(err.message, true);
+      }
+      later();
+    });
+
+    const slider = row.querySelector('input[data-vol]');
+    if (slider) {
+      const txt = row.querySelector('.jf-voltxt');
+      slider.addEventListener('input', () => {
+        box._jfBusyUntil = Date.now() + 4000; // hold off re-renders while dragging
+        txt.textContent = slider.value;
+      });
+      slider.addEventListener('change', async () => {
+        box._jfBusyUntil = 0;
+        try {
+          await api.jellyfinVolume(sessionId, Number(slider.value));
+        } catch (err) {
+          toast(err.message, true);
+        }
+        later();
+      });
+    }
+
+    row.querySelector('button[data-mute]')?.addEventListener('click', async (e) => {
+      e.currentTarget.disabled = true;
+      try {
+        await api.jellyfinMute(sessionId, e.currentTarget.dataset.mute === '1');
+      } catch (err) {
+        toast(err.message, true);
+      }
+      later();
+    });
   });
+}
+
+// The "Play something" dialog: pick a device, search (or browse Continue
+// watching / Next up), tap to play. Lives on <body>, so the widget's 5s
+// re-render never touches it.
+function openJellyfinPicker() {
+  ensureJellyfinStyles();
+  if (document.querySelector('.jf-picker-overlay')) return;
+
+  const overlay = document.createElement('div');
+  overlay.className = 'jf-picker-overlay';
+  overlay.innerHTML = `
+    <div class="jf-picker" role="dialog" aria-label="Play on Jellyfin">
+      <div class="jf-picker-head">
+        <strong>Play on Jellyfin</strong>
+        <button type="button" class="jf-close" aria-label="Close">✕</button>
+      </div>
+      <div class="jf-picker-row">
+        <label>Play on <select class="jf-target"></select></label>
+        <button type="button" class="jf-refresh" title="Refresh devices">↻</button>
+      </div>
+      <input type="search" class="jf-search" placeholder="Search movies, shows, episodes, music…" autocomplete="off" />
+      <div class="jf-results"></div>
+    </div>`;
+  document.body.appendChild(overlay);
+
+  const targetSel = overlay.querySelector('.jf-target');
+  const searchEl = overlay.querySelector('.jf-search');
+  const results = overlay.querySelector('.jf-results');
+
+  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  function close() {
+    document.removeEventListener('keydown', onKey);
+    overlay.remove();
+  }
+  document.addEventListener('keydown', onKey);
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+  overlay.querySelector('.jf-close').addEventListener('click', close);
+
+  async function loadTargets() {
+    targetSel.innerHTML = '';
+    try {
+      const { targets } = await api.getJellyfinTargets();
+      if (!targets.length) {
+        targetSel.innerHTML = `<option value="">No controllable devices — open Jellyfin on one</option>`;
+        return;
+      }
+      for (const t of targets) {
+        const o = document.createElement('option');
+        o.value = t.sessionId;
+        o.textContent = `${t.deviceName}${t.client ? ` (${t.client})` : ''}${t.isPlaying ? ' ▶' : ''}`;
+        targetSel.appendChild(o);
+      }
+      let saved = null;
+      try { saved = localStorage.getItem(JF_TARGET_KEY); } catch { /* ignore */ }
+      if (saved && targets.some((t) => t.sessionId === saved)) targetSel.value = saved;
+    } catch (err) {
+      targetSel.innerHTML = `<option value="">⚠ ${escapeHtml(err.message)}</option>`;
+    }
+  }
+  targetSel.addEventListener('change', () => {
+    try { localStorage.setItem(JF_TARGET_KEY, targetSel.value); } catch { /* ignore */ }
+  });
+  overlay.querySelector('.jf-refresh').addEventListener('click', loadTargets);
+
+  const TYPE_LABEL = { Movie: 'Movie', Series: 'Series', Episode: 'Episode', Audio: 'Track', MusicAlbum: 'Album' };
+
+  function cardHtml(i) {
+    const canResume = i.resumeSec >= 30 && (!i.durationSec || i.resumeSec < i.durationSec * 0.95);
+    const actions = canResume
+      ? `<button type="button" data-act="resume">▶ Resume ${fmtTime(i.resumeSec)}</button><button type="button" data-act="start">↺ From start</button>`
+      : `<button type="button" data-act="start">▶ Play</button>`;
+    const sub = [TYPE_LABEL[i.type] || i.type, i.subtitle].filter(Boolean).join(' · ');
+    return `
+      <div class="jf-card" data-id="${escapeAttr(i.id)}" data-name="${escapeAttr(i.name)}" data-resume="${i.resumeSec || 0}">
+        <img class="jf-card-img" alt="" src="${escapeAttr(api.jellyfinImageUrl(i.id, i.imageTag))}" onerror="this.remove()" />
+        <div class="jf-card-info">
+          <div class="jf-card-title">${escapeHtml(i.name)}</div>
+          <div class="jf-card-sub">${escapeHtml(sub)}</div>
+          <div class="jf-card-actions">${actions}</div>
+        </div>
+      </div>`;
+  }
+
+  const section = (title, items) =>
+    items.length ? `<div class="jf-section">${escapeHtml(title)}</div>${items.map(cardHtml).join('')}` : '';
+
+  let reqSeq = 0; // ignore out-of-order responses while typing
+
+  async function showBrowse() {
+    const mine = ++reqSeq;
+    results.innerHTML = `<div class="jf-empty">Loading…</div>`;
+    try {
+      const { continueWatching, nextUp } = await api.jellyfinBrowse();
+      if (mine !== reqSeq) return;
+      results.innerHTML =
+        section('Continue watching', continueWatching) + section('Next up', nextUp) ||
+        `<div class="jf-empty">Type to search your library.</div>`;
+    } catch (err) {
+      if (mine === reqSeq) results.innerHTML = `<div class="jf-empty">⚠ ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function runSearch(q) {
+    const mine = ++reqSeq;
+    results.innerHTML = `<div class="jf-empty">Searching…</div>`;
+    try {
+      const { items } = await api.jellyfinSearch(q);
+      if (mine !== reqSeq) return;
+      results.innerHTML = items.length ? items.map(cardHtml).join('') : `<div class="jf-empty">No matches for “${escapeHtml(q)}”.</div>`;
+    } catch (err) {
+      if (mine === reqSeq) results.innerHTML = `<div class="jf-empty">⚠ ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  let debounce;
+  searchEl.addEventListener('input', () => {
+    clearTimeout(debounce);
+    debounce = setTimeout(() => {
+      const q = searchEl.value.trim();
+      if (q) runSearch(q); else showBrowse();
+    }, 350);
+  });
+
+  results.addEventListener('click', async (e) => {
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return;
+    const card = btn.closest('.jf-card');
+    const sessionId = targetSel.value;
+    if (!sessionId) { toast('Pick a device to play on first', true); return; }
+    btn.disabled = true;
+    const startSec = btn.dataset.act === 'resume' ? Number(card.dataset.resume) || 0 : 0;
+    try {
+      await api.jellyfinPlay(sessionId, card.dataset.id, startSec, card.dataset.name);
+      toast(`Playing ${card.dataset.name}`);
+      close();
+    } catch (err) {
+      toast(err.message, true);
+      btn.disabled = false;
+    }
+  });
+
+  loadTargets();
+  showBrowse();
+  searchEl.focus();
 }
 
 // ---------- Board widgets: host-stats / service-status / clock / countdown (ops roadmap Phase 2a) ----------

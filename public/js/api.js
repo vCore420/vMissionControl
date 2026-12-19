@@ -136,6 +136,15 @@ export const api = {
   getJellyfinStatus: () => request('GET', '/api/jellyfin/status'),
   jellyfinNowPlaying: () => request('GET', '/api/jellyfin/now-playing'),
   jellyfinCommand: (sessionId, command) => request('POST', '/api/jellyfin/command', { sessionId, command }),
+  jellyfinSeek: (sessionId, positionSec) => request('POST', '/api/jellyfin/seek', { sessionId, positionSec }),
+  jellyfinVolume: (sessionId, volume) => request('POST', '/api/jellyfin/volume', { sessionId, volume }),
+  jellyfinMute: (sessionId, muted) => request('POST', '/api/jellyfin/mute', { sessionId, muted }),
+  getJellyfinUsers: () => request('GET', '/api/jellyfin/users'),
+  getJellyfinTargets: () => request('GET', '/api/jellyfin/targets'),
+  jellyfinSearch: (q) => request('GET', `/api/jellyfin/search?q=${encodeURIComponent(q)}`),
+  jellyfinBrowse: () => request('GET', '/api/jellyfin/browse'),
+  jellyfinPlay: (sessionId, itemId, startPositionSec, title) =>
+    request('POST', '/api/jellyfin/play', { sessionId, itemId, startPositionSec, title }),
   jellyfinImageUrl: (itemId, tag) =>
     `/api/jellyfin/image/${encodeURIComponent(itemId)}${tag ? `?tag=${encodeURIComponent(tag)}` : ''}`,
 

@@ -1820,6 +1820,50 @@ el('saveComfyBtn').addEventListener('click', async () => {
 // broadcast carries `hasApiKey`, never the key itself, so the field starts
 // blank and a blank field on save means "keep what's saved".
 
+// "Browse as user" — the Play-something picker searches the library as one
+// Jellyfin user (an API key has none of its own). Built here rather than in
+// the HTML so it needs no markup changes; populated from the server's /Users.
+function ensureJellyfinUserField() {
+  let sel = el('jellyfinUserId');
+  if (sel) return sel;
+  const anchor = el('jellyfinKeyHint');
+  if (!anchor) return null;
+  const wrap = document.createElement('div');
+  wrap.style.marginTop = '12px';
+  wrap.innerHTML = `
+    <label for="jellyfinUserId" style="display:block;margin-bottom:4px">Browse as user</label>
+    <select id="jellyfinUserId"><option value="">Auto (only works if the server has one user)</option></select>
+    <div id="jellyfinUserHint" style="margin-top:4px;color:var(--text-faint)">Used by the board widget's “Play something” search. Save a key first to load the list.</div>`;
+  anchor.insertAdjacentElement('afterend', wrap);
+  return el('jellyfinUserId');
+}
+
+async function loadJellyfinUsers(selected) {
+  const sel = ensureJellyfinUserField();
+  if (!sel) return;
+  sel.dataset.loaded = '';
+  if (!state.config.jellyfin?.hasApiKey || !state.config.jellyfin?.baseUrl) return;
+  try {
+    const { users } = await api.getJellyfinUsers();
+    sel.innerHTML = '';
+    const auto = document.createElement('option');
+    auto.value = '';
+    auto.textContent = 'Auto (only works if the server has one user)';
+    sel.appendChild(auto);
+    for (const u of users) {
+      const o = document.createElement('option');
+      o.value = u.id;
+      o.textContent = u.name;
+      sel.appendChild(o);
+    }
+    sel.value = selected || '';
+    sel.dataset.loaded = '1'; // only send userId on save once the list really loaded
+    el('jellyfinUserHint').textContent = 'Used by the board widget’s “Play something” search.';
+  } catch (err) {
+    el('jellyfinUserHint').textContent = `Couldn’t load users: ${err.message}`;
+  }
+}
+
 function renderJellyfinSection() {
   if (!el('jellyfinBaseUrl')) return;
   const j = state.config.jellyfin || { baseUrl: '', hasApiKey: false };
@@ -1831,6 +1875,7 @@ function renderJellyfinSection() {
     : 'No key stored yet.';
   el('jellyfinResult').classList.add('hidden');
   el('jellyfinSaveError').classList.add('hidden');
+  loadJellyfinUsers(j.userId);
 }
 
 el('saveJellyfinBtn').addEventListener('click', async () => {
@@ -1839,6 +1884,8 @@ el('saveJellyfinBtn').addEventListener('click', async () => {
   const payload = { baseUrl: el('jellyfinBaseUrl').value.trim() };
   const key = el('jellyfinApiKey').value.trim();
   if (key) payload.apiKey = key;
+  const userSel = el('jellyfinUserId');
+  if (userSel?.dataset.loaded) payload.userId = userSel.value;
   try {
     await api.updateSettings({ jellyfin: payload });
     await loadAll();
